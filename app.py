@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """
-Job Tracker - Web Frontend
-Run with:  streamlit run app.py
-Uses the same S3 bucket + index as jobtrack.py (CLI and web app stay in sync).
+Job Tracker - Web Frontend (cloud-deployable)
+
+Works in two modes automatically:
+  1. Streamlit Community Cloud: reads AWS keys, bucket, and app password
+     from st.secrets (set them in the app's Settings -> Secrets).
+  2. Local on your Mac: falls back to ~/.jobtrack.json + your local
+     'aws configure' credentials. No password needed locally.
+
+Run locally:   streamlit run app.py
 """
 
 import json
@@ -20,19 +26,59 @@ CONFIG_PATH = Path.home() / ".jobtrack.json"
 INDEX_KEY = "applications/index.json"
 PREFIX = "applications/"
 
-# ---------------------------------------------------------------- helpers
+# ---------------------------------------------------------------- config
 
-def load_config():
-    if not CONFIG_PATH.exists():
-        return None
-    with open(CONFIG_PATH) as f:
-        return json.load(f)
+def get_settings():
+    """Return (bucket, region, aws_key, aws_secret, password) from
+    st.secrets if present, else from local config."""
+    try:
+        if "S3_BUCKET" in st.secrets:
+            return (
+                st.secrets["S3_BUCKET"],
+                st.secrets.get("AWS_REGION", "us-east-1"),
+                st.secrets.get("AWS_ACCESS_KEY_ID"),
+                st.secrets.get("AWS_SECRET_ACCESS_KEY"),
+                st.secrets.get("APP_PASSWORD"),
+            )
+    except Exception:
+        pass
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH) as f:
+            cfg = json.load(f)
+        return cfg["bucket"], cfg["region"], None, None, None
+    return None, None, None, None, None
 
 
 @st.cache_resource
-def get_s3(region):
+def get_s3(region, key, secret):
+    if key and secret:
+        return boto3.client("s3", region_name=region,
+                            aws_access_key_id=key,
+                            aws_secret_access_key=secret)
     return boto3.client("s3", region_name=region)
 
+
+# ---------------------------------------------------------------- auth
+
+def check_password(expected):
+    """Simple password gate. Returns True when unlocked."""
+    if not expected:          # no password set (local mode) -> open
+        return True
+    if st.session_state.get("auth_ok"):
+        return True
+
+    st.title("🔒 Job Application Tracker")
+    pw = st.text_input("Password", type="password")
+    if st.button("Unlock", type="primary"):
+        if pw == expected:
+            st.session_state["auth_ok"] = True
+            st.rerun()
+        else:
+            st.error("Wrong password.")
+    return False
+
+
+# ---------------------------------------------------------------- s3 helpers
 
 def load_index(s3, bucket):
     try:
@@ -78,7 +124,6 @@ def save_application(s3, bucket, company, role, link, notes,
     app_id = base_id if base_id not in existing else f"{base_id}-{uuid.uuid4().hex[:6]}"
     folder = f"{PREFIX}{app_id}/"
 
-    # JD: uploaded file wins, else pasted text
     if jd_file is not None:
         suffix = Path(jd_file.name).suffix or ".txt"
         jd_key = folder + "jd" + suffix
@@ -91,7 +136,6 @@ def save_application(s3, bucket, company, role, link, notes,
                       Body=jd_text.encode("utf-8"),
                       ContentType="text/plain; charset=utf-8")
 
-    # Resume
     resume_key = folder + resume_file.name
     ctype = mimetypes.guess_type(resume_file.name)[0] or "application/octet-stream"
     s3.put_object(Bucket=bucket, Key=resume_key,
@@ -121,16 +165,21 @@ def save_application(s3, bucket, company, role, link, notes,
 # ---------------------------------------------------------------- UI
 
 st.set_page_config(page_title="Job Tracker", page_icon="📋", layout="centered")
-st.title("📋 Job Application Tracker")
 
-cfg = load_config()
-if cfg is None:
-    st.error("Not configured yet. In the terminal, run:\n\n"
-             "`python jobtrack.py init --bucket YOUR-BUCKET --region us-east-1`")
+bucket, region, aws_key, aws_secret, password = get_settings()
+
+if bucket is None:
+    st.error("Not configured. Locally: run "
+             "`python jobtrack.py init --bucket YOUR-BUCKET --region us-east-1`. "
+             "On Streamlit Cloud: add S3_BUCKET, AWS_REGION, AWS_ACCESS_KEY_ID, "
+             "AWS_SECRET_ACCESS_KEY, APP_PASSWORD in Settings -> Secrets.")
     st.stop()
 
-s3 = get_s3(cfg["region"])
-bucket = cfg["bucket"]
+if not check_password(password):
+    st.stop()
+
+st.title("📋 Job Application Tracker")
+s3 = get_s3(region, aws_key, aws_secret)
 
 tab_add, tab_view = st.tabs(["➕ New application", "📂 My applications"])
 
