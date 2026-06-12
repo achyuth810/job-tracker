@@ -1,0 +1,7 @@
+.jobtrack.json
+.streamlit/
+*.csv
+resumes/
+jd.txt
+__pycache__/
+.DS_Store
